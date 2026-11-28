@@ -1,53 +1,98 @@
-# ChessNet: Deep Reinforcement Learning Chess Engine
+# ChessNet: AlphaZero-style Reinforcement Learning for Chess Endgames
 
-## Project Overview
-ChessNet is a chess engine built from scratch, implementing a Deep Reinforcement Learning pipeline inspired by the AlphaZero architecture. Unlike traditional engines that rely on hand-crafted heuristics, this model learns to evaluate positions and select moves through self-play and Monte Carlo Tree Search (MCTS).
+ChessNet is an AlphaZero-style engine written from scratch in Python and TensorFlow/Keras. It learns to play chess endgames purely through self-play: a residual neural network guides a Monte Carlo Tree Search, and the games it plays against itself become its own training data. It uses no human games and no hand-crafted evaluation.
 
-## Technical Architecture
+**Scope.** Training a full chess engine the AlphaZero way takes thousands of GPU hours. To make the approach work on a single consumer GPU, this project deliberately restricts itself to endgames with kings, queens and rooks, with **King + Queen vs. King + Rook (KQvKR)** as the final goal. KQvKR is tactically rich and asymmetric, and it is notoriously difficult to convert even for strong human players.
 
-### Deep Neural Network
-The core of the engine is a dual-headed Residual Network (ResNet) implemented in Keras/TensorFlow:
-* **Shared Backbone:** A series of residual blocks for deep feature extraction from the board state.
-* **Policy Head:** Outputs a probability distribution over all legal moves.
-* **Value Head:** Provides a scalar evaluation of the current position (Win/Draw/Loss probability).
-* **State Representation:** Chess boards are encoded as $8 \times 8 \times 6$ tensors, capturing piece positions and types for both players.
+## Results
 
-### Monte Carlo Tree Search (MCTS)
-The search algorithm combines the neural network's intuition with look-ahead tree search:
-* **PUCT Algorithm:** Uses the Predictor + Upper Confidence Bound for Trees to balance exploration and exploitation.
-* **Batched Inference:** Optimized to process multiple leaf nodes simultaneously for improved search efficiency.
-* **Dirichlet Noise:** Applied at the root node to ensure diverse exploration during training.
+- The network learned to convert KQvK, KRvK and finally KQvKR from random positions, progressing through all four curriculum phases on its own.
+- In the final KQvKR phase it converts **roughly 75–95 % of theoretically won positions**. "Won" is defined by the Syzygy tablebase; the network never sees the tablebase evaluation itself.
+- Tested against Stockfish via a UCI wrapper, the trained network can hold its own in the KQvKR endgame.
+- Total compute: about 200 hours on a single GPU and around 1.3 billion MCTS simulations, running at about 2,200 nodes per second.
 
-### Training & Curriculum Learning
-To optimize the learning process, the engine utilizes a curriculum-based approach:
-* **Endgame Bootstrapping:** Training begins with simplified endgame positions (e.g., KQvK, KRvK) using Syzygy tablebases for ground-truth validation.
-* **Self-Play Pipeline:** The model generates its own training data by playing against itself, progressively increasing the complexity of the positions.
-* **Automated Benchmarking:** New model iterations are evaluated in competitive battle modes against the current best model to ensure continuous improvement.
+![Win rate during training](docs/winrate.png)
 
-### Real-Time Visualization
-A custom web-based dashboard (Flask/SocketIO) was developed to monitor the training process and visualize the MCTS decision-making logic in real-time.
+*Share of theoretically won positions the network actually converted during self-play. The dotted lines mark the transitions between curriculum phases.*
+
+![Policy and value loss](docs/losses.png)
+
+## How it works
+
+### Network
+
+![Network architecture](docs/architecture.png)
+
+- **Input:** the board encoded as an 8×8×6 tensor, with one plane each for the king, queen and rook of the side to move and of the opponent
+- **Backbone:** a 3×3 convolution followed by 8 residual blocks with 128 filters each
+- **Policy head:** 3,584 logits (64 squares × 56 queen-style move directions/distances), which covers every king, queen and rook move
+- **Value head:** win/draw/loss probabilities
+
+### Search
+
+- **PUCT** selection, the same exploration/exploitation rule used by AlphaZero
+- **Batched leaf evaluation** with virtual loss, so the GPU evaluates many positions per call
+- **Dirichlet noise** at the root during self-play to keep exploration diverse
+
+### Training and curriculum
+
+Starting directly with KQvKR would produce mostly meaningless games, so training follows a curriculum:
+
+| Phase | Endgame | Purpose |
+|---|---|---|
+| 1 | KQvK, short distance to mate | learn what checkmate is |
+| 2 | KQvK, arbitrary positions | convert with the queen |
+| 3 | KRvK (+ some KQvK) | the harder rook mate |
+| 4 | KQvKR (+ some KRvK) | the target endgame |
+
+The model moves on to the next phase once its win rate passes a threshold. Syzygy tablebases are used **only to generate meaningful starting positions** and to measure the win rate. The training targets come entirely from self-play. Board symmetries (flips and rotation) are used for data augmentation.
+
+Each new model must beat the current best model in an automated evaluation match before it replaces it.
+
+**Lesson learned:** most of the compute went into network inference inside the MCTS during self-play, not into gradient updates. A faster search, for example a compiled language or tree reuse between moves, would be the most effective next step.
 
 ## Usage
 
-### 1. Testing the pre-trained model
-The /checkpoints directory already contains the currently strongest pre-trained model (model_best.keras). You can use this out-of-the-box to play directly against the engine or test the network's performance without investing your own compute time into self-play.
+```bash
+pip install -r requirements.txt
+```
 
-### 2. Starting your own training (Self-Play)
-To start the learning process from scratch and train the neural network via self-play, simply run the following command:
+The 3- and 4-piece Syzygy tables needed for training are included in `syzygy/`.
 
-    python selfplay.py
+### Play against the trained model
 
-Note on starting positions: The training uses a curriculum learning approach. To generate meaningful and solvable endgames (like KQvK or KRvK) at the beginning, the script relies on 3- and 4-piece Syzygy tablebases. These are already fully included in the /syzygy directory, so you don't need to download anything else. All required output directories (e.g., for new checkpoints) are created automatically.
+```bash
+python app.py
+```
 
-### 3. Live Viewer: Watching the learning process
-The project includes a custom local web dashboard to visualize the training progress and MCTS in real-time. To use it, keep selfplay.py running and start the server in a second terminal window:
+Then open http://localhost:5000. The web interface shows the board together with live MCTS statistics such as visit counts, move evaluations and the win probability. Only positions with kings, queens and rooks are supported.
 
-    python serve_viewer.py
+### Train from scratch
 
-Then, simply open http://localhost:8080 in your browser. You will see the current board states, move history, and the network's evaluation (win/loss probability) live.
+```bash
+python selfplay.py
+```
 
-### 4. Important note on evaluation (Best Model Tracking)
-The training script includes an automated battle mode: every few epochs, the newly trained model plays against the current best model. Only if the new model wins is it saved as the new model_best.keras.
+Checkpoints are written to `checkpoints/`. To start completely from scratch, remove or rename `checkpoints/model_best.keras` first. Otherwise every new model is benchmarked against the provided trained one and will not be accepted for a long time.
 
-If you want to start your training completely from scratch (tabula rasa):
-Please rename or delete the provided model in the /checkpoints directory beforehand. Since the included model is already very strong, your new, untrained network will lose every evaluation game initially. It would take a disproportionately long time for your network to reach this high level and beat the internal benchmark.
+### Watch training live
+
+In a second terminal, while `selfplay.py` is running:
+
+```bash
+python serve_viewer.py
+```
+
+Then open http://localhost:8080 to watch the current self-play games and the network's evaluation.
+
+## Project structure
+
+| File | Purpose |
+|---|---|
+| `chessnet.py` | network architecture (ResNet with policy and value heads) |
+| `encoder.py` | board and move encoding, including symmetry augmentation |
+| `mcts.py` | batched Monte Carlo Tree Search used for self-play |
+| `selfplay.py` | training loop: curriculum, self-play, training, evaluation matches |
+| `game_logger.py` | writes the current game for the live viewer |
+| `app.py`, `gui_mcts.py`, `templates/` | interactive web app with MCTS visualization |
+| `serve_viewer.py`, `viewer.html` | live viewer for the training process |
