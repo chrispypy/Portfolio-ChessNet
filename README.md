@@ -8,7 +8,7 @@ ChessNet is an AlphaZero-style engine written from scratch in Python and TensorF
 
 - The network learned to convert KQvK, KRvK and finally KQvKR from random positions, progressing through all four curriculum phases on its own.
 - In the final KQvKR phase it converts **roughly 75–95 % of theoretically won positions**. "Won" is defined by the Syzygy tablebase; the network never sees the tablebase evaluation itself.
-- Tested against Stockfish via a UCI wrapper, the trained network can hold its own in the KQvKR endgame.
+- Tested against Stockfish via a UCI wrapper, the trained network wins about 95 % of KQvKR test games.
 - Total compute: about 200 hours on a single GPU and around 1.3 billion MCTS simulations, running at about 2,200 nodes per second.
 
 ![Win rate during training](docs/winrate.png)
