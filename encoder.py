@@ -99,14 +99,20 @@ class Encoder:
         ]
 
 
+# Eingabe-Ebenen: 6 Figuren-Ebenen + 50-Züge-Zähler + Wiederholungs-Flag
+N_PLANES = 8
+
+
 class BoardEncoder:
     def __init__(self):
         pass
 
     def encode(self, board: chess.Board):
-        # returned einen 8 x 8 x 6 tensor, sodass die ersten 3 Ebenen 
-        # eine Maske der Koenig/Damen/Tuerme von dem Spieler der am Zug ist 
-        # und die zweiten 3 das gleiche fuer den Gegner.
+        # returned einen 8 x 8 x 8 tensor:
+        #   Ebenen 0-2: Koenig/Dame/Turm des Spielers am Zug
+        #   Ebenen 3-5: das gleiche fuer den Gegner
+        #   Ebene 6:    50-Zuege-Zaehler (halfmove_clock / 100), konstant ueber das Brett
+        #   Ebene 7:    1, wenn die Stellung in der Partie schon einmal vorkam
 
         turn = board.turn
         bitboards = np.zeros((6,1), dtype=np.uint64)
@@ -118,11 +124,16 @@ class BoardEncoder:
         bitboards[5] = board.pieces_mask(chess.ROOK, not turn)
 
         bits = np.unpackbits(bitboards.view(np.uint8), axis=1, bitorder='little')
-        return bits.reshape(6,8,8).transpose(1,2,0).astype(np.float32)
+        planes = np.empty((8, 8, N_PLANES), dtype=np.float32)
+        planes[:, :, :6] = bits.reshape(6,8,8).transpose(1,2,0)
+        planes[:, :, 6] = min(board.halfmove_clock, 100) / 100.0
+        # Wiederholung ist erst nach 4 Halbzuegen ohne Schlagzug moeglich (spart Rechenzeit)
+        planes[:, :, 7] = float(board.halfmove_clock >= 4 and board.is_repetition(2))
+        return planes
 
     @staticmethod
     def augment_board(board_enc: np.ndarray):
-        """Gibt 3 augmentierte Versionen des Board-Tensors (8,8,6) zurueck.
+        """Gibt 3 augmentierte Versionen des Board-Tensors (8,8,N_PLANES) zurueck.
         H-Flip (file-Achse), V-Flip (rank-Achse), 180-Rotation."""
         return [
             board_enc[:, ::-1, :].copy(),     # H-Flip: File a<->h

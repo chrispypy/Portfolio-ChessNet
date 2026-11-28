@@ -3,6 +3,7 @@ from keras.models import Model
 from keras.regularizers import l2
 from keras.optimizers import Adam
 from keras.losses import CategoricalCrossentropy
+from encoder import N_PLANES
 MODEL_FILTERS = 128
 N_BLOCKS = 8
 LR = 1e-3
@@ -24,7 +25,7 @@ def resnet_block(x, filters):
     return x
 
 def build_chessnet(model_filters=MODEL_FILTERS, n_blocks=N_BLOCKS, lr=LR):
-    inputs = Input(shape=(8,8,6))
+    inputs = Input(shape=(8, 8, N_PLANES))
     x = Conv2D(MODEL_FILTERS, 3, padding='same', use_bias=False, kernel_regularizer=l2(REG_CONST))(inputs)
     x = BatchNormalization()(x)
     x = Activation('relu')(x)

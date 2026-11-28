@@ -24,6 +24,20 @@ MAX_MOVES = 200          # Maximale Züge pro Spiel (Remis bei Überschreitung -
 BUFFER_SIZE = 100_000     # Max Positionen im Replay Buffer
 TRAIN_SAMPLES = 8192     # Positionen pro Trainings-Epoche (hoch wegen 4x Augmentation)
 N_BATTLE = 20            # Spiele im Battle-Modus
+EPOCHS_PER_ITERATION = 4 # Trainings-Epochen pro Iteration (vorher bis zu 30 -> starkes Overfitting auf den Buffer)
+# Die Verteidigerseite (ohne Dame bzw. ohne Turm in KRvK) bekommt mehr MCTS-Simulationen.
+# Im Self-Play verteidigt das Netz sonst zu schwach, und die Angriffsseite lernt nur, einen
+# schwachen Gegner zu schlagen. Die tiefere Suche macht die Verteidigung stärker, ohne
+# Wissen von außen (bleibt tabula rasa).
+DEFENDER_SIM_FACTOR = 2
+# Anteil der KQvKR-Partien, die nur zur MESSUNG gegen perfekte Tablebase-Verteidigung
+# gespielt werden. Diese Partien landen NICHT im Trainingspuffer.
+TB_EVAL_PROB = 0.1
+# Messpartien nur aus Stellungen, in denen der Turm nicht sofort fällt (DTZ in Halbzügen).
+# Etwa ein Drittel der gewonnenen KQvKR-Stellungen ist in <= 4 Halbzügen taktisch erledigt;
+# die würden die Messung aufblähen, ohne etwas über die eigentliche Endspieltechnik zu sagen.
+TB_EVAL_MIN_DTZ = 10
+METRICS_FILE = 'training_metrics_v2.csv'  # neue Spalten -> neue Datei, alte bleibt erhalten
 SYZYGY_PATH = os.path.join(os.path.dirname(__file__), 'syzygy')
 CHECKPOINT_DIR = os.path.join(os.path.dirname(__file__), 'checkpoints')
 RES_DICT = {'1-0':     1,
@@ -134,15 +148,70 @@ def generate_random_endgame(tablebase=None, max_dtz=999, queen_color=None, endga
         return board, queen_color, endgame_type, expected_winner
 
 
+def won_kqvkr_position(tablebase, min_dtz=0, queen_color=None):
+    """Zufällige KQvKR-Stellung, die laut Tablebase für die Damenseite gewonnen ist und
+    in der das Schlagen des Turms mehr als `min_dtz` Halbzüge entfernt ist.
+    Gibt (board, queen_color, dtz) zurück."""
+    while True:
+        board, qc, _, expected_winner = generate_random_endgame(
+            tablebase, queen_color=queen_color, endgame_dict={'KQvKR': 1.0})
+        if expected_winner != qc:
+            continue
+        dtz = abs(tablebase.probe_dtz(board))
+        if dtz > min_dtz:
+            return board, qc, dtz
+
+
+# ─────────────────────────────────────────────
+# Tablebase-Verteidiger
+# ─────────────────────────────────────────────
+def _defense_score(board: chess.Board, tablebase) -> float:
+    """Bewertet eine Stellung aus Sicht des Verteidigers (der Angreifer ist am Zug).
+    Höher = besser für den Verteidiger."""
+    if board.is_checkmate():
+        return 10_000                     # Verteidiger hat sogar gewonnen
+    if board.is_stalemate() or board.is_insufficient_material():
+        return 5_000                      # Remis
+    try:
+        wdl = tablebase.probe_wdl(board)  # aus Sicht des Angreifers
+        if wdl < 2:                       # Remis, "cursed win" oder Verteidiger gewinnt
+            return 5_000 - 10 * wdl
+        dtz = tablebase.probe_dtz(board)
+    except chess.syzygy.MissingTableError:
+        return 0
+    if board.halfmove_clock + dtz > 100:  # Angreifer schafft es nicht vor der 50-Züge-Regel
+        return 5_000
+    return dtz                            # sonst: so lange wie möglich durchhalten
+
+
+def tablebase_defense_move(board: chess.Board, tablebase) -> chess.Move:
+    """Perfekte Verteidigung: der Zug, der den Gewinn am längsten hinauszögert
+    (bei gleich guten Zügen zufällig, für mehr Vielfalt)."""
+    best_move, best_key = None, None
+    for move in board.legal_moves:
+        board.push(move)
+        key = (_defense_score(board, tablebase), np.random.random())
+        board.pop()
+        if best_key is None or key > best_key:
+            best_move, best_key = move, key
+    return best_move
+
+
 # ─────────────────────────────────────────────
 # Ein einzelnes Spiel spielen
 # ─────────────────────────────────────────────
 def play_game(mcts: MCTS, logger: GameLogger, tablebase=None, max_dtz=999, endgame_dict=None):
     """
     Spiele ein komplettes Spiel mit MCTS und sammle Trainingsdaten.
-    Gibt (game_data, result, queen_color, endgame_type, expected_winner) zurück.
+    Gibt (game_data, result, queen_color, endgame_type, expected_winner, tb_eval) zurück.
+    tb_eval: True bei einer Messpartie gegen die Tablebase-Verteidigung. Das Netz spielt
+    dann ohne Explorationsrauschen, und die Partie darf nicht ins Training einfließen.
     """
     board, queen_color, endgame_type, expected_winner = generate_random_endgame(tablebase, max_dtz, endgame_dict=endgame_dict)
+    tb_eval = (tablebase is not None and endgame_type == 'KQvKR'
+               and expected_winner == queen_color and np.random.random() < TB_EVAL_PROB)
+    if tb_eval:
+        board, queen_color, _ = won_kqvkr_position(tablebase, TB_EVAL_MIN_DTZ, queen_color)
     logger.new_game(board)
     game_data = []
     move_count = 0
@@ -151,21 +220,30 @@ def play_game(mcts: MCTS, logger: GameLogger, tablebase=None, max_dtz=999, endga
 
     while not board.is_game_over(claim_draw=True) and move_count < MAX_MOVES:
         temperature = 1 if move_count < TEMP_THRESHOLD else 0
-        
+
+        if tb_eval and board.turn != queen_color:
+            chosen_move = tablebase_defense_move(board, tablebase)
+            board.push(chosen_move)
+            move_count += 1
+            logger.log_move(board, chosen_move)
+            continue
+
         # Dynamische Reduzierung der Simulationen für triviale Endspiele (KQvK, KRvK) (erstmal deaktiviert, wegen schlechten turm endspielen)
         if len(board.piece_map()) <= 3:
             current_sims = min(N_SIMULATIONS, 800)
         else:
             current_sims = N_SIMULATIONS
+        if board.turn != queen_color:
+            current_sims *= DEFENDER_SIM_FACTOR
 
-        visits, moves, root_eval = mcts.search(board, current_sims)
+        visits, moves, root_eval = mcts.search(board, current_sims, add_noise=not tb_eval)
 
         board_encoding = board_encoder.encode(board)
         policy_target = np.zeros(move_encoder.policy_size)
         for visit, move in zip(visits, moves):
             policy_target[move_encoder.encode(move)] = visit
         turn = board.turn
-        game_data.append((board_encoding, policy_target, turn))
+        game_data.append((board_encoding, policy_target, turn, move_count))
 
         # Eval aus MCTS-Root (kein extra Netz-Aufruf nötig!)
         eval_white = root_eval if turn else -root_eval
@@ -185,7 +263,7 @@ def play_game(mcts: MCTS, logger: GameLogger, tablebase=None, max_dtz=999, endga
     else:
         result = board.result(claim_draw=True)
     logger.game_over(board, result)
-    return game_data, result, queen_color, endgame_type, expected_winner
+    return game_data, result, queen_color, endgame_type, expected_winner, tb_eval
 
 
 # ─────────────────────────────────────────────
@@ -223,13 +301,14 @@ class ReplayBuffer:
         white_win = float(res == 1)
         black_win = float(res == -1)
 
-        discount = 0.99  # DISCOUNT: Jeder Zug weiter weg vom Matt kostet 1% Win-Probability
+        discount = 0.99  # DISCOUNT: Jeder Halbzug weiter weg vom Ende kostet 1% Win-Probability
+        last_ply = game_data[-1][3] if game_data else 0
 
-        current_w = white_win
-        current_b = black_win
-
-        # Rückwärts iterieren, um nahe am Matt die vollen 100% zu vergeben
-        for board_enc, policy_target, turn in reversed(game_data):
+        # Discount nach echtem Abstand in Halbzügen
+        for board_enc, policy_target, turn, ply in reversed(game_data):
+            factor = discount ** (last_ply - ply)
+            current_w = white_win * factor
+            current_b = black_win * factor
             # Der Decay blutet in die Draw-Probability (Sicherheit nimmt ab)
             current_draw = 1.0 - current_w - current_b
 
@@ -248,9 +327,6 @@ class ReplayBuffer:
             for ab, ap in zip(aug_boards, aug_policies):
                 self.buffer.append((ab, ap, value_target))
 
-            current_w *= discount
-            current_b *= discount
-
     def sample(self, n=TRAIN_SAMPLES):
         """Zufälliges Sample aus dem Buffer."""
         n = min(n, len(self.buffer))
@@ -266,7 +342,7 @@ class ReplayBuffer:
 # ─────────────────────────────────────────────
 # Checkpoints
 # ─────────────────────────────────────────────
-def save_checkpoint(model, iteration, phase, recent_results, is_best=False):
+def save_checkpoint(model, iteration, phase, recent_results, recent_tb_results=(), is_best=False):
     os.makedirs(CHECKPOINT_DIR, exist_ok=True)
     model.save(os.path.join(CHECKPOINT_DIR, 'model_latest.keras'))
     if is_best:
@@ -276,18 +352,34 @@ def save_checkpoint(model, iteration, phase, recent_results, is_best=False):
         'iteration': iteration,
         'phase': phase,
         'recent_results': list(recent_results),
+        'recent_tb_results': list(recent_tb_results),
+        'tb_eval_min_dtz': TB_EVAL_MIN_DTZ,
     }
     with open(os.path.join(CHECKPOINT_DIR, 'state.json'), 'w') as f:
         json.dump(state, f)
     print(f"  Checkpoint gespeichert (Iter {iteration+1}, Phase {phase+1})")
 
 def log_metrics(metrics: dict):
-    filepath = os.path.join(CHECKPOINT_DIR, 'training_metrics.csv')
-    file_exists = os.path.exists(filepath)
-    with open(filepath, 'a', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=metrics.keys())
-        if not file_exists:
-            writer.writeheader()
+    filepath = os.path.join(CHECKPOINT_DIR, METRICS_FILE)
+    rows, fieldnames = [], list(metrics.keys())
+    if os.path.exists(filepath):
+        with open(filepath, newline='') as f:
+            reader = csv.DictReader(f)
+            old_fields = reader.fieldnames or []
+            if old_fields == fieldnames:
+                rows = None  # Spalten unverändert: einfach anhängen
+            else:
+                rows = list(reader)
+                fieldnames = old_fields + [k for k in fieldnames if k not in old_fields]
+    if rows is None:
+        with open(filepath, 'a', newline='') as f:
+            csv.DictWriter(f, fieldnames=fieldnames).writerow(metrics)
+        return
+    # Neue Datei oder neue Spalten: komplett (neu) schreiben, fehlende Werte bleiben leer
+    with open(filepath, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
         writer.writerow(metrics)
 
 
@@ -345,6 +437,9 @@ def train():
         phase = state['phase']
         if phase >= len(CURRICULUM): phase = len(CURRICULUM) - 1 # Fallback für alte Saves
         recent_results = deque(state['recent_results'], maxlen=50)
+        # Ältere Messergebnisse nur übernehmen, wenn sie mit derselben DTZ-Schwelle entstanden sind
+        same_eval = state.get('tb_eval_min_dtz') == TB_EVAL_MIN_DTZ
+        recent_tb_results = deque(state.get('recent_tb_results', []) if same_eval else [], maxlen=50)
         max_dtz, win_threshold, endgame_dict = CURRICULUM[phase]
         # LR passend zur aktuellen Phase setzen
         if phase >= 3:
@@ -359,6 +454,7 @@ def train():
         phase = 0
         max_dtz, win_threshold, endgame_dict = CURRICULUM[phase]
         recent_results = deque(maxlen=50)
+        recent_tb_results = deque(maxlen=50)
         print("Neues Training gestartet.")
 
     encoder = Encoder()
@@ -384,7 +480,7 @@ def train():
         print(f"Iteration {iteration + 1}/{N_ITERATIONS}")
         print(f"  Curriculum Phase {phase + 1}/{len(CURRICULUM)} (max DTZ={max_dtz})")
         print(f"{'='*50}")
-        epochs = min(30, max(5, len(replay_buffer) // 2000))
+        epochs = EPOCHS_PER_ITERATION
 
         # ── Setup Epoch Metrics ──
         epoch_metrics = {
@@ -394,6 +490,9 @@ def train():
             'max_dtz': max_dtz,
             'avg_game_length': 0.0,
             'win_rate': 0.0,
+            'win_rate_vs_tb': 0.0,
+            'games_vs_tb': 0,
+            'tb_eval_min_dtz': TB_EVAL_MIN_DTZ,
             'loss': 0.0,
             'policy_loss': 0.0,
             'value_loss': 0.0,
@@ -407,23 +506,27 @@ def train():
         game_lengths = []
         primary_type = max(endgame_dict, key=endgame_dict.get)  # Haupttyp für Win-Rate
         for game_num in range(N_GAMES):
-            game_data, result, queen_color, endgame_type, expected_winner = play_game(mcts, logger, tablebase, max_dtz, endgame_dict)
-            replay_buffer.add_game(game_data, result)
-            game_lengths.append(len(game_data))
-
-            # Curriculum: Win-Rate anhand Tablebase-Erwartung tracken (nur Haupttyp)
-            if endgame_type == primary_type and expected_winner is not None:
-                actual_winner = None
-                if result == '1-0':
-                    actual_winner = chess.WHITE
-                elif result == '0-1':
-                    actual_winner = chess.BLACK
-                recent_results.append(actual_winner == expected_winner)
+            game_data, result, queen_color, endgame_type, expected_winner, tb_eval = play_game(mcts, logger, tablebase, max_dtz, endgame_dict)
+            actual_winner = {'1-0': chess.WHITE, '0-1': chess.BLACK}.get(result)
+            if tb_eval:
+                # Nur Messung, kein Training: Gewinnt das Netz gegen perfekte Verteidigung?
+                recent_tb_results.append(actual_winner == queen_color)
+                epoch_metrics['games_vs_tb'] += 1
+            else:
+                replay_buffer.add_game(game_data, result)
+                game_lengths.append(len(game_data))
+                if endgame_type == primary_type and expected_winner is not None:
+                    # Curriculum: Win-Rate anhand Tablebase-Erwartung tracken (nur Haupttyp, Self-Play)
+                    recent_results.append(actual_winner == expected_winner)
 
             if (game_num + 1) % 10 == 0:
                 print(f"  Spiel {game_num + 1}/{N_GAMES} abgeschlossen")
 
         epoch_metrics['avg_game_length'] = sum(game_lengths) / max(1, len(game_lengths))
+        if recent_tb_results:
+            epoch_metrics['win_rate_vs_tb'] = sum(recent_tb_results) / len(recent_tb_results)
+            print(f"  Win-Rate gegen Tablebase-Verteidigung (letzte {len(recent_tb_results)}): "
+                  f"{epoch_metrics['win_rate_vs_tb']:.1%}")
         print(f"  Buffer: {len(replay_buffer)} Positionen")
         if len(replay_buffer) < BATCH_SIZE * 4:
             print('Zu wenig Positionen im Buffer, überspringe Training')
@@ -526,7 +629,7 @@ def train():
 
         # Checkpoint speichern
         log_metrics(epoch_metrics)
-        save_checkpoint(model, iteration, phase, recent_results, is_best=is_best)
+        save_checkpoint(model, iteration, phase, recent_results, recent_tb_results, is_best=is_best)
 
 
 if __name__ == '__main__':

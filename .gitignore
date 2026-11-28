@@ -25,3 +25,6 @@ Thumbs.db
 
 scratch
 presentation
+
+# Sicherung der Checkpoints vor der Umstellung auf 8 Eingabe-Ebenen
+checkpoints_backup_6planes/

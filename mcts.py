@@ -3,6 +3,8 @@ import cython_chess
 import numpy as np
 import tensorflow as tf
 
+from encoder import N_PLANES
+
 
 C_PUCT = 1.5           # Exploration-Konstante für PUCT
 VIRTUAL_LOSS = 3.0      # Virtual Loss Wert für Batched MCTS
@@ -111,13 +113,17 @@ class MCTSNode:
         return np.argmax(puct)
 
 class MCTS:
-    def __init__(self, model, encoder, board_encoder):
+    def __init__(self, model, encoder, board_encoder, reuse_tree: bool = True):
         self.model = model
         self.encoder = encoder
         self.board_encoder = board_encoder
+        # Suchbaum zwischen Zügen wiederverwenden: Der Teilbaum unter dem gespielten Zug
+        # (bzw. den beiden gespielten Halbzügen) wird zur neuen Wurzel.
+        self.reuse_tree = reuse_tree
+        self._last_root = None
         
         if not hasattr(self.model, '_fast_predict'):
-            @tf.function(input_signature=[tf.TensorSpec(shape=(None, 8, 8, 6), dtype=tf.float32)])
+            @tf.function(input_signature=[tf.TensorSpec(shape=(None, 8, 8, N_PLANES), dtype=tf.float32)])
             def fast_predict(x):
                 return self.model(x, training=False)
             self.model._fast_predict = fast_predict
@@ -142,17 +148,25 @@ class MCTS:
             tmp_board.pop()
             history_set.add(tmp_board._transposition_key())
 
-        root = MCTSNode(root_board)
-        root.history_set = history_set  
-        
-        root_eval = self._expand_node_single(root)
+        root = self._reusable_root(root_board) if self.reuse_tree else None
+        if root is not None:
+            root_eval = self._evaluate_single(root)
+        else:
+            # Kopie: das Spiel zieht danach auf root_board weiter, der Baum muss die
+            # Stellung zum Zeitpunkt der Suche behalten (für die Wiederverwendung)
+            root = MCTSNode(root_board.copy())
+            root_eval = self._expand_node_single(root)
+        root.history_set = history_set
+        self._last_root = root
 
         # wenn nur ein legaler Zug -> fertig
         if len(root.legal_moves) == 1:
             visits = np.array([1.0], dtype=np.float32)
             return visits, root.legal_moves, root_eval
 
-        # Exploration: Dirichlet-Rauschen auf Root-Node Priors anwenden
+        # Exploration: Dirichlet-Rauschen auf Root-Node Priors anwenden.
+        # Rauschen liegt immer nur auf der aktuellen Wurzel; alle Knoten darunter haben
+        # saubere Prioren. Ein wiederverwendeter Teilbaum bekommt hier frisches Rauschen.
         if add_noise:
             dirichlet_alpha = 0.3
             dirichlet_epsilon = 0.25
@@ -161,6 +175,11 @@ class MCTS:
                 root.child_priors = (1 - dirichlet_epsilon) * root.child_priors + dirichlet_epsilon * noise
                 for i, move in enumerate(root.legal_moves):
                     root.children[move].prior = root.child_priors[i]
+
+        # Bei Wiederverwendung zählen die vorhandenen Besuche mit. Mindestens ein Viertel
+        # der Simulationen wird aber neu gerechnet, damit das frische Rauschen wirkt.
+        existing = int(root.child_visits.sum())
+        n_simulations = max(n_simulations - existing, n_simulations // 4)
 
         sims_done = 0
         while sims_done < n_simulations:
@@ -184,8 +203,9 @@ class MCTS:
                     sims_done += 1
                     continue
 
-                # Fall 2: Kollision (Knoten schon expanded von anderem Pfad in diesem Batch)
-                if leaf.is_expanded():
+                # Fall 2: Kollision (gleiches Blatt wurde in diesem Batch schon ausgewählt;
+                # expandiert wird erst nach dem Batch, daher über die Liste prüfen)
+                if any(leaf is pending for pending in leaves):
                     self._remove_virtual_loss(path)
                     continue
 
@@ -259,6 +279,34 @@ class MCTS:
             child = MCTSNode(board=None, parent=node, move=move, parent_action_idx=i)
             child.prior = priors[i]
             node.children[move] = child
+
+    def _reusable_root(self, board: chess.Board):
+        """Sucht im letzten Suchbaum den Knoten zur aktuellen Stellung (1 oder 2 Halbzüge
+        weiter). Gibt ihn als neue, abgetrennte Wurzel zurück oder None."""
+        old = self._last_root
+        if old is None or old.board is None:
+            return None
+        old_stack, new_stack = old.board.move_stack, board.move_stack
+        n_new = len(new_stack) - len(old_stack)
+        if not 1 <= n_new <= 2 or new_stack[:len(old_stack)] != old_stack:
+            return None
+        node = old
+        for move in new_stack[len(old_stack):]:
+            if not node.is_expanded() or move not in node.children:
+                return None
+            node = node.children[move]
+            node.ensure_board()
+        if node.is_terminal or not node.is_expanded() or node.board.fen() != board.fen():
+            return None
+        node.parent = None
+        node.parent_action_idx = None
+        return node
+
+    def _evaluate_single(self, node: MCTSNode) -> float:
+        """Netz-Bewertung eines Knotens (P(win) - P(loss)), ohne ihn neu zu expandieren."""
+        batch_in = np.expand_dims(self.board_encoder.encode(node.board), axis=0)
+        value_probs = self._fast_predict(tf.constant(batch_in))[1].numpy()[0]
+        return float(value_probs[0] - value_probs[2])
 
     def _expand_node_single(self, node: MCTSNode):
         """Convenience: Expandiere Root-Knoten mit einzelner Netz-Evaluation. Gibt root_eval zurück."""

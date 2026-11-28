@@ -2,6 +2,8 @@ import chess
 import cython_chess
 import numpy as np
 import tensorflow as tf
+
+from encoder import N_PLANES
 import time
 
 C_PUCT = 1.5
@@ -124,7 +126,7 @@ class GuiMCTS:
         self.stop_flag = False
         
         if not hasattr(self.model, '_fast_predict'):
-            @tf.function(input_signature=[tf.TensorSpec(shape=(None, 8, 8, 6), dtype=tf.float32)])
+            @tf.function(input_signature=[tf.TensorSpec(shape=(None, 8, 8, N_PLANES), dtype=tf.float32)])
             def fast_predict(x):
                 return self.model(x, training=False)
             self.model._fast_predict = fast_predict

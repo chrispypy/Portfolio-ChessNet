@@ -2,15 +2,17 @@
 Startet einen lokalen Server für den Live-Viewer.
 
 Usage:
-    python serve_viewer.py
+    python serve_viewer.py          # Port 8080
+    python serve_viewer.py 8081     # anderer Port
 
-Dann im Browser: http://localhost:8080
+Dann im Browser: http://localhost:8080/viewer.html
 """
 
 import http.server
 import os
+import sys
 
-PORT = 8080
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8080
 DIR = os.path.dirname(os.path.abspath(__file__))
 
 

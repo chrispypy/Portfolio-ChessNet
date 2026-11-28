@@ -21,8 +21,9 @@ MAX_HISTORY = 20  # Anzahl fertige Spiele die gespeichert werden
 
 
 class GameLogger:
-    def __init__(self, path=GAME_LOG_PATH, is_logging=True):
+    def __init__(self, path=GAME_LOG_PATH, is_logging=True, write_every=5):
         self.path = path
+        self.write_every = write_every
         self.is_logging = is_logging
         self.moves = []
         self.fens = []
@@ -45,8 +46,8 @@ class GameLogger:
         self.fens.append(board.fen())
         if eval_score is not None:
             self.evals.append(round(float(eval_score), 3))
-        # Nur alle 5 Züge auf Disk schreiben (game_over schreibt immer)
-        if len(self.moves) % 5 == 0:
+        # Nur alle `write_every` Züge auf Disk schreiben (game_over schreibt immer)
+        if len(self.moves) % self.write_every == 0:
             self._write()
 
     def game_over(self, board: chess.Board, result: str):
